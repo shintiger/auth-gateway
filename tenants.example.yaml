@@ -1,0 +1,16 @@
+tenants:
+  - name: example
+    hosts:
+      - "*.example.com"
+      - "example.com"
+    issuer: "https://auth.example.com"
+    callbackURL: "https://sso.example.com/auth/callback"
+    cookieDomain: ".example.com"
+    clientID: "YOUR_OIDC_CLIENT_ID"
+    projectID: ""
+    scopes:
+      - "openid"
+      - "profile"
+      - "email"
+      - "offline_access"
+      - "urn:zitadel:iam:org:project:roles"
