@@ -269,13 +269,9 @@ func (g *Gateway) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 1. Bearer / API mode -> validate JWT and return 401 on failure.
-	if isAPIRequest(r) {
-		authz := r.Header.Get("Authorization")
-		if !strings.HasPrefix(strings.ToLower(authz), "bearer ") {
-			writeJSON401(w, "missing bearer token")
-			return
-		}
+	// 1. Bearer mode: explicit Authorization: Bearer header always uses JWT validation.
+	authz := r.Header.Get("Authorization")
+	if strings.HasPrefix(strings.ToLower(authz), "bearer ") {
 		rawToken := strings.TrimSpace(authz[7:])
 		verifierCfg := &oidc.Config{
 			SkipClientIDCheck: tenant.cfg.ProjectID == "",
@@ -283,6 +279,7 @@ func (g *Gateway) handleVerify(w http.ResponseWriter, r *http.Request) {
 		}
 		tok, err := provider.Verifier(verifierCfg).Verify(ctx, rawToken)
 		if err != nil {
+			log.Printf("[%s] bearer verify failed host=%s uri=%s: %v", tenant.cfg.Name, fwdHost, r.Header.Get("X-Forwarded-Uri"), err)
 			writeJSON401(w, "invalid or expired token")
 			return
 		}
@@ -292,8 +289,13 @@ func (g *Gateway) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Cookie / Browser mode -> lookup Redis session, auto-refresh, or 302 redirect.
-	redirectToLogin := func() {
+	// 2. Cookie / Browser mode -> lookup Redis session, auto-refresh, or 401/302.
+	failUnauthenticated := func(reason string) {
+		if isAPIRequest(r) {
+			log.Printf("[%s] api 401 host=%s uri=%s reason=%s", tenant.cfg.Name, fwdHost, r.Header.Get("X-Forwarded-Uri"), reason)
+			writeJSON401(w, reason)
+			return
+		}
 		proto := r.Header.Get("X-Forwarded-Proto")
 		if proto == "" {
 			proto = "https"
@@ -305,17 +307,18 @@ func (g *Gateway) handleVerify(w http.ResponseWriter, r *http.Request) {
 		origURL := fmt.Sprintf("%s://%s%s", proto, fwdHost, origURI)
 		cbURL, _ := url.Parse(tenant.cfg.CallbackURL)
 		loginURL := fmt.Sprintf("%s://%s/auth/login?rd=%s", cbURL.Scheme, cbURL.Host, url.QueryEscape(origURL))
+		log.Printf("[%s] redirect 302 host=%s uri=%s reason=%s", tenant.cfg.Name, fwdHost, origURI, reason)
 		http.Redirect(w, r, loginURL, http.StatusFound)
 	}
 
 	cookie, err := r.Cookie(sessionCookieName)
 	if err != nil || cookie.Value == "" {
-		redirectToLogin()
+		failUnauthenticated("missing session cookie")
 		return
 	}
 	sessID, ok := verifySessionID(cookie.Value, g.cookieSecret)
 	if !ok {
-		redirectToLogin()
+		failUnauthenticated("invalid session cookie signature")
 		return
 	}
 
@@ -333,12 +336,12 @@ func (g *Gateway) handleVerify(w http.ResponseWriter, r *http.Request) {
 	sessKey := fmt.Sprintf("sess:%s:%s", tenant.cfg.Name, sessID)
 	rawSess, err := g.rdb.Get(ctx, sessKey).Bytes()
 	if err != nil {
-		redirectToLogin()
+		failUnauthenticated("session not found in store")
 		return
 	}
 	var sess Session
 	if err := json.Unmarshal(rawSess, &sess); err != nil {
-		redirectToLogin()
+		failUnauthenticated("corrupt session")
 		return
 	}
 
@@ -346,7 +349,7 @@ func (g *Gateway) handleVerify(w http.ResponseWriter, r *http.Request) {
 	if time.Until(sess.ExpiresAt) < 30*time.Second {
 		if sess.RefreshToken == "" {
 			_ = g.rdb.Del(ctx, sessKey).Err()
-			redirectToLogin()
+			failUnauthenticated("session expired without refresh token")
 			return
 		}
 		ts := oauthCfg.TokenSource(ctx, &oauth2.Token{RefreshToken: sess.RefreshToken})
@@ -354,7 +357,7 @@ func (g *Gateway) handleVerify(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			log.Printf("[%s] token refresh failed for user %s: %v", tenant.cfg.Name, sess.UserID, err)
 			_ = g.rdb.Del(ctx, sessKey).Err()
-			redirectToLogin()
+			failUnauthenticated("token refresh failed")
 			return
 		}
 		sess.AccessToken = newTok.AccessToken
